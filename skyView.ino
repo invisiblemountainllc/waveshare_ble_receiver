@@ -5,6 +5,9 @@ void skyView()
   uint16_t radius2 = radius + 50;
   float myHeading;
 
+  // True only when GPS is enabled in Settings, has an active fix, and speed exceeds movingSpeedThreshold
+  bool isMovingMode = (gpsInstalled == 1) && GPSdataFlag && (mySpeed > movingSpeedThreshold);
+
   if (resetSerial == 1) {
     saveDistance = 0;  // set the distance to zero if no sonde is currently active
     vel_v = 0;         // set the vertical velocity to zero if no sonde is currently active
@@ -55,10 +58,9 @@ void skyView()
       labelY = labelY + 4;
     }
     canvas.setCursor(labelX, labelY); // draw labels
-    if ((mySpeed > sdSpeed)) {
+    if (isMovingMode) {
       canvas.print(labels[i]);
-    }
-    if ((mySpeed <= sdSpeed)) {
+    } else {
       if (magDev != 0.0) canvas.print(labelsC[i]); // labels if you are using Magnetic Declination
       else canvas.print(labelsB[i]);               // labels for true north
     }
@@ -78,7 +80,7 @@ void skyView()
   float sondeDrift = ((windDirection - 180) - 90) * (PI / 180);
 
   // elevation reference rings
-  if ((mySpeed <= sdSpeed)) {
+  if (!isMovingMode) {
     canvas.drawCircle(compassX2, compassY2, radius2 / 3, 1);     // 30 degree reference
     canvas.drawCircle(compassX2, compassY2, radius2 * 2 / 3, 1); // 60 degree reference
   }
@@ -96,7 +98,7 @@ void skyView()
     int16_t ny11 = ny8 + 20 * sin(sondeDrift);
     canvas.fillTriangle(nx9, ny9, nx10, ny10, nx11, ny11, 1); // draw current wind direction
 
-    if ((mySpeed <= sdSpeed)) {
+    if (!isMovingMode) {
       canvas.fillCircle(nx8, ny8, 8, 1);              // draw balloon position
       canvas.drawLine(nx8 - 4, ny8, nx8 + 4, ny8, 0); // horizontal cross
       canvas.drawLine(nx8, ny8 - 4, nx8, ny8 + 4, 0); // vertical cross
@@ -107,7 +109,7 @@ void skyView()
   float relativeSpeed = (hSpeed * cos((windDirection - courseToBalloon) * PI / 180.0)) -
                         (mySpeed * cos((myBearing - courseToBalloon) * PI / 180.0));
 
-  if ((mySpeed > sdSpeed)) {
+  if (isMovingMode) {
     myHeading = ((bearing - myBearing) - 90);
     needleRad = myHeading * PI / 180;
   } else {
@@ -126,7 +128,7 @@ void skyView()
   canvas.fillCircle(compassX2, compassY2, 8, 1);
   canvas.fillCircle(compassX2, compassY2, 5, 0);
 
-  if (mySpeed > sdSpeed) {
+  if (isMovingMode) {
     canvas.fillCircle(compassX2, compassY2, 8, 1);
     canvas.fillTriangle(nx6, ny6, nx7, ny7, nx, ny, 1);
     canvas.fillCircle(compassX2, compassY2, 5, 0);
@@ -138,7 +140,7 @@ void skyView()
   canvas.print(String((myHeading), 0));
   canvas.setFont(&FreeSerif9pt7b);
 
-  if (mySpeed > sdSpeed) {
+  if (isMovingMode) {
     canvas.setCursor(305, 70);
     canvas.print(String("Heading"));
   } else {
