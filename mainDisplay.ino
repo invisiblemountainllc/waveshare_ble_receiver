@@ -166,7 +166,7 @@ void mainDisplay()
       if (!GPSdataFlag) {
         canvas.print("Waiting on GPS fix");
       } else {
-        canvas.print("GPS fixed");
+        canvas.print("GPS locked");
       }
     }
     canvas.setCursor(180, 160);

@@ -1,5 +1,4 @@
-void gpsInformation()
-{
+void gpsInformation() {
   canvas.fillScreen(0);
   canvas.setFont(NULL);
   canvas.setTextColor(1);
@@ -68,8 +67,8 @@ void gpsInformation()
 
   // --- Satellites, HDOP & Fix Age ---
   uint32_t sats = (gpsInstalled == 1 && gps.satellites.isValid()) ? gps.satellites.value() : 0;
-  double hdop   = (gpsInstalled == 1 && gps.hdop.isValid()) ? gps.hdop.hdop() : 99.9;
-  uint32_t age  = (gpsInstalled == 1 && gps.location.isValid()) ? gps.location.age() : 0;
+  double hdop = (gpsInstalled == 1 && gps.hdop.isValid()) ? gps.hdop.hdop() : 99.9;
+  uint32_t age = (gpsInstalled == 1 && gps.location.isValid()) ? gps.location.age() : 0;
 
   canvas.setCursor(10, 194);
   canvas.printf("SATS: %lu", (unsigned long)sats);
@@ -103,13 +102,17 @@ void gpsInformation()
 
   canvas.setCursor(10, 274);
   if (gpsInstalled == 1) {
-    canvas.printf("NMEA Chars: %lu | Pass: %lu | Fail: %lu",
-                  (unsigned long)gps.charsProcessed(),
+    canvas.printf("NMEA:%lu/%lu | SD:%s | BAT:%.2fV",
                   (unsigned long)gps.passedChecksum(),
-                  (unsigned long)gps.failedChecksum());
+                  (unsigned long)gps.failedChecksum(),
+                  sdCardReady ? "OK" : "NO",
+                  v_bat);
   } else {
-    canvas.print("Set gpsInstalled = 1 in Settings.ino to enable UART GPS");
+    canvas.printf("GPS off | SD: %s | BAT: %.2fV",
+                  sdCardReady ? "OK" : "NO SD",
+                  v_bat);
   }
+
 
   pushCanvasToRLCD(false);
 }

@@ -23,6 +23,9 @@ struct SondeHistory {
   uint16_t last_sec_of_day = 65535;
   int32_t last_latitude = 0;
   int32_t last_longitude = 0;
+  uint32_t last_alt_ft = 0;
+  int last_rssi = 0;
+  uint32_t packet_count = 0;
   unsigned long last_seen_ms = 0;
   unsigned long last_unique_rx_ms = 0;
 };
