@@ -1,5 +1,6 @@
 void flightProfile()
 {
+  bool isMetric = (userUnits == 1);
   canvas.fillScreen(0);
   canvas.setFont(NULL);
   canvas.setTextColor(1);
@@ -14,7 +15,7 @@ void flightProfile()
     canvas.print("FLIGHT PROFILE");
   }
   canvas.setCursor(330, 10);
-  canvas.printf("[%u/%u]", PAGE_FLIGHT_PROFILE + 1, PAGE_COUNT);
+  canvas.printf("[%u/%u]", getActivePageIndex(PAGE_FLIGHT_PROFILE), getActivePageCount());
   canvas.drawFastHLine(0, 34, RLCD_W, 1);
   canvas.drawFastHLine(0, 35, RLCD_W, 1);
 
@@ -31,7 +32,7 @@ void flightProfile()
   // --- Compute Min/Max Bounds Across Ring Buffer ---
   float altMin = 999999.0f;
   float altMax = -999999.0f;
-  float vvAbsMax = 500.0f; // Minimum +/-500 ft/min scale so small noise doesn't look huge
+  float vvAbsMax = 500.0f;
 
   for (size_t i = 0; i < profileCount; i++) {
     size_t idx = (profileHead + PROFILE_BUF_SIZE - profileCount + i) % PROFILE_BUF_SIZE;
@@ -42,13 +43,11 @@ void flightProfile()
     if (v > vvAbsMax) vvAbsMax = v;
   }
 
-  // Pad altitude range slightly so flat traces don't divide by zero
   if ((altMax - altMin) < 200.0f) {
     float mid = (altMax + altMin) * 0.5f;
     altMin = max(0.0f, mid - 100.0f);
     altMax = mid + 100.0f;
   }
-  // Round vertical speed scale up to next 500 ft/min step
   vvAbsMax = ceilf(vvAbsMax / 500.0f) * 500.0f;
 
   // --- Plot Area Geometry ---
@@ -58,27 +57,41 @@ void flightProfile()
   const int plotH = 176;
   const int zeroY = plotY + (plotH / 2);
 
-  // Frame & Left/Right Axis Labels
   canvas.drawRect(plotX, plotY, plotW, plotH, 1);
 
   canvas.setTextSize(1);
-  // Left Y-axis: Altitude (solid)
+  // Left Y-axis: Altitude
   canvas.setCursor(4, plotY - 12);
-  canvas.print("ALT(ft)");
+  canvas.print(isMetric ? "ALT(m)" : "ALT(ft)");
   canvas.setCursor(4, plotY);
-  canvas.printf("%.0fk", altMax / 1000.0f);
-  canvas.setCursor(4, plotY + plotH - 8);
-  canvas.printf("%.0fk", altMin / 1000.0f);
+  if (isMetric) {
+    canvas.printf("%.1fk", (altMax * 0.3048f) / 1000.0f);
+    canvas.setCursor(4, plotY + plotH - 8);
+    canvas.printf("%.1fk", (altMin * 0.3048f) / 1000.0f);
+  } else {
+    canvas.printf("%.0fk", altMax / 1000.0f);
+    canvas.setCursor(4, plotY + plotH - 8);
+    canvas.printf("%.0fk", altMin / 1000.0f);
+  }
 
-  // Right Y-axis: Vertical Velocity (dashed)
+  // Right Y-axis: Vertical Velocity
   canvas.setCursor(plotX + plotW + 4, plotY - 12);
-  canvas.print("Vv(fpm)");
+  canvas.print(isMetric ? "Vv(m/s)" : "Vv(fpm)");
   canvas.setCursor(plotX + plotW + 4, plotY);
-  canvas.printf("+%.0f", vvAbsMax);
-  canvas.setCursor(plotX + plotW + 4, zeroY - 4);
-  canvas.print("0");
-  canvas.setCursor(plotX + plotW + 4, plotY + plotH - 8);
-  canvas.printf("-%.0f", vvAbsMax);
+  if (isMetric) {
+    float vvMaxMs = vvAbsMax / 196.8504f;
+    canvas.printf("+%.1f", vvMaxMs);
+    canvas.setCursor(plotX + plotW + 4, zeroY - 4);
+    canvas.print("0");
+    canvas.setCursor(plotX + plotW + 4, plotY + plotH - 8);
+    canvas.printf("-%.1f", vvMaxMs);
+  } else {
+    canvas.printf("+%.0f", vvAbsMax);
+    canvas.setCursor(plotX + plotW + 4, zeroY - 4);
+    canvas.print("0");
+    canvas.setCursor(plotX + plotW + 4, plotY + plotH - 8);
+    canvas.printf("-%.0f", vvAbsMax);
+  }
 
   // Legend at top of plot
   canvas.drawFastHLine(plotX + 6, 45, 18, 1);
@@ -92,19 +105,16 @@ void flightProfile()
   canvas.setCursor(plotX + 137, 42);
   canvas.print("Vert Spd");
 
-//  canvas.setCursor(plotX + 205, 42);
-//  canvas.printf("Peak:%.0fk", maxAltitude / 1000.0f);
-
   canvas.setCursor(plotX + 195, 42);
-  canvas.printf("%s Pk:%.0fk", (profileFullFlight == 1) ? "[FULL]" : "[ROLL]", maxAltitude / 1000.0f);
+  float dispPeakK = isMetric ? ((maxAltitude * 0.3048f) / 1000.0f) : (maxAltitude / 1000.0f);
+  canvas.printf("%s Pk:%.1fk", (profileFullFlight == 1) ? "[FULL]" : "[ROLL]", dispPeakK);
 
-
-  // Dotted zero-line for Vertical Velocity
+  // Dotted zero-line
   for (int x = plotX + 2; x < plotX + plotW - 2; x += 4) {
     canvas.drawPixel(x, zeroY, 1);
   }
 
-  // --- Plot Altitude (Thick Solid) & Vertical Speed (Dashed) ---
+  // --- Plot Traces ---
   int prevX = 0, prevAltY = 0, prevVvY = 0;
 
   for (size_t i = 0; i < profileCount; i++) {
@@ -123,11 +133,8 @@ void flightProfile()
     vvY = constrain(vvY, plotY + 2, plotY + plotH - 2);
 
     if (i > 0) {
-      // Thick solid line for Altitude
       canvas.drawLine(prevX, prevAltY, x, altY, 1);
       canvas.drawLine(prevX, prevAltY + 1, x, altY + 1, 1);
-
-      // Dashed / dotted trace for Vertical Velocity
       if (i % 2 == 1) {
         canvas.drawLine(prevX, prevVvY, x, vvY, 1);
       }
@@ -138,11 +145,17 @@ void flightProfile()
     prevVvY = vvY;
   }
 
-  // --- Footer Bar: Live Alt, Vv, TTG & Span ---
+  // --- Footer Bar ---
   canvas.drawFastHLine(0, 246, RLCD_W, 1);
   canvas.setTextSize(2);
   canvas.setCursor(10, 254);
-  canvas.printf("ALT:%luft  Vv:%+.0ffpm", (unsigned long)saveAltitude, vSpeed);
+  if (isMetric) {
+    canvas.printf("ALT:%lum  Vv:%+.1fm/s",
+                  (unsigned long)roundf(saveAltitude * 0.3048f),
+                  vSpeed / 196.8504f);
+  } else {
+    canvas.printf("ALT:%luft  Vv:%+.0ffpm", (unsigned long)saveAltitude, vSpeed);
+  }
 
   canvas.setTextSize(1);
   canvas.setCursor(10, 278);
@@ -153,8 +166,13 @@ void flightProfile()
 
   if (vSpeed < -100.0f && saveAltitude > userAlt) {
     float ttgMin = (saveAltitude - userAlt) / fabsf(vSpeed);
-    canvas.printf("Samples:%u (%.1fm) | Est. Touchdown: %.1f min (at %.0fft)",
-                  (unsigned int)profileCount, spanMin, ttgMin, userAlt);
+    if (isMetric) {
+      canvas.printf("Samples:%u (%.1fm) | Est. Touchdown: %.1f min (at %.0fm)",
+                    (unsigned int)profileCount, spanMin, ttgMin, userAlt * 0.3048);
+    } else {
+      canvas.printf("Samples:%u (%.1fm) | Est. Touchdown: %.1f min (at %.0fft)",
+                    (unsigned int)profileCount, spanMin, ttgMin, userAlt);
+    }
   } else {
     canvas.printf("Samples:%u (%.1fm) | Status: %s",
                   (unsigned int)profileCount, spanMin,

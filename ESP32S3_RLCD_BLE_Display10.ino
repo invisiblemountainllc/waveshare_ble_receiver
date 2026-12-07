@@ -1,3 +1,21 @@
+//  The display used in this project is made by Waveshare: https://waveshare.com
+//
+//
+//  in Arduino IDE, the board type is ESP32S3 Dev Module
+//  and you *must* set these parameters below from the Tools menu in Arduino IDE
+//  before compiling and downloading to the display or it won't work.
+//
+//         must set board: "ESP32S3 Dev Module"
+//         USB CDC On Boot: "Enabled"
+//         Flash Mode: "QIO 80Mhz"
+//         Flash Size: "16MB (128Mb)"
+//         Partition Scheme "16M Flash (3MB APP/9.9MB FATFS)"
+//         PSRAM: "OPI PSRAM"
+//
+//  Check the settings in the Settings.ino file for your configuration.
+//  **** if the display is currently sleeping, you can immediately come out of deep sleep with the left button on the display
+//  **** if the display is currently simply powered off completely, the normal middle button will power up the display
+//
 #include "types.h"
 #include <BLEDevice.h>
 #include <BLEScan.h>
@@ -11,20 +29,39 @@
 #include <ESP32Time.h>  // by fbiego, 2.0.6 or later
 #include "display_bsp.h"
 #include <Wire.h>
+#include "SD_MMC.h"
 #include "PCF85063A-SOLDERED.h"
 #include <TinyGPS++.h>  // Library TinyGPSPlus by Mikal Hart 13.0.0, or later
 #include "esp_sleep.h"
 #include "driver/rtc_io.h"
 
-#define RTC_SDA_PIN 13  // used for a realtime clock display. The time is updated and saved on receiving BLE packets
+#define RTC_SDA_PIN 13  // Shared I2C bus for PCF85063A RTC & onboard SHTC3 sensor
 #define RTC_SCL_PIN 14
+#define SHTC3_I2C_ADDR 0x70
 
 PCF85063A hwRtc;
 unsigned long lastHwRtcSyncMs = 0;
 
+// Onboard SHTC3 Temp/Humidity State (polled only when viewing rtcClock.ino)
+const unsigned long SHTC3_READ_INTERVAL_MS = 30000UL;
+float shtc3TempC = 0.0f;
+float shtc3Humidity = 0.0f;
+bool shtc3HasValidReading = false;
+unsigned long lastShtc3ReadMs = 0;
+
+// RTC Sync Source Tracking for UI Status Indicator
+enum RtcSyncSource {
+  RTC_SRC_HW = 0,
+  RTC_SRC_BLE,
+  RTC_SRC_GPS
+};
+volatile uint8_t rtcSyncSource = RTC_SRC_HW;
+
 // Forward declarations for sketch tabs & helpers
 void loadSettings();
 void initHardwareRTC();
+void processSerialCommands();
+void updateSHTC3(bool forceRead = false);
 void initGPS();
 void updateGPS();
 void mainDisplay();
@@ -32,14 +69,19 @@ void skyView();
 void gpsInformation();
 void flightProfile();
 void sondeList();
+void rtcClock();
 
 // Forward declarations for sdStorage.ino
 void initSDCard();
+void loadSettingsFromSD();
+void saveDefaultSettingsToSD();
 void saveStateToSD();
 void appendFlightLogCSV(const DisplayTelemetry& d);
 void clearSondeHistory();
 
+
 extern bool sdCardReady;
+extern bool sdSettingsLoaded;
 extern volatile bool sdSavePending;
 extern unsigned long lastSdStateSaveMs;
 
@@ -56,7 +98,7 @@ extern unsigned long lastSdStateSaveMs;
 
 const int buttonPin = 18;
 const unsigned long BUTTON_DEBOUNCE_MS = 250;
-const char* versionName = "0.97";
+const char* versionName = "1.01";
 
 enum DisplayPage {
   PAGE_PRIMARY = 0,
@@ -65,8 +107,66 @@ enum DisplayPage {
   PAGE_GPS_INFO,
   PAGE_FLIGHT_PROFILE,
   PAGE_SONDE_LIST,
+  PAGE_RTC_CLOCK,
   PAGE_COUNT
 };
+
+// Page visibility toggles & default startup page (populated by loadSettings() in Settings.ino)
+bool enablePagePrimary = true;
+bool enablePageMainDisplay = true;
+bool enablePageSkyView = true;
+bool enablePageGpsInfo = true;
+bool enablePageFlightProfile = true;
+bool enablePageSondeList = true;
+bool enablePageRtcClock = true;
+uint8_t defaultPage = PAGE_PRIMARY;
+
+bool isPageEnabled(uint8_t page) {
+  switch (page) {
+    case PAGE_PRIMARY: return enablePagePrimary;
+    case PAGE_MAIN_DISPLAY: return enablePageMainDisplay;
+    case PAGE_SKY_VIEW: return enablePageSkyView;
+    case PAGE_GPS_INFO: return enablePageGpsInfo;
+    case PAGE_FLIGHT_PROFILE: return enablePageFlightProfile;
+    case PAGE_SONDE_LIST: return enablePageSondeList;
+    case PAGE_RTC_CLOCK: return enablePageRtcClock;
+    default: return false;
+  }
+}
+
+uint8_t getFirstEnabledPage() {
+  for (uint8_t i = 0; i < PAGE_COUNT; i++) {
+    if (isPageEnabled(i)) return i;
+  }
+  enablePagePrimary = true;  // Safety fallback if user disabled all pages
+  return PAGE_PRIMARY;
+}
+
+uint8_t getNextEnabledPage(uint8_t current) {
+  for (uint8_t step = 1; step <= PAGE_COUNT; step++) {
+    uint8_t candidate = (current + step) % PAGE_COUNT;
+    if (isPageEnabled(candidate)) {
+      return candidate;
+    }
+  }
+  return getFirstEnabledPage();
+}
+
+uint8_t getActivePageCount() {
+  uint8_t count = 0;
+  for (uint8_t i = 0; i < PAGE_COUNT; i++) {
+    if (isPageEnabled(i)) count++;
+  }
+  return (count > 0) ? count : 1;
+}
+
+uint8_t getActivePageIndex(uint8_t page) {
+  uint8_t idx = 0;
+  for (uint8_t i = 0; i <= page && i < PAGE_COUNT; i++) {
+    if (isPageEnabled(i)) idx++;
+  }
+  return (idx > 0) ? idx : 1;
+}
 
 // Preserved across deep sleep cycles (must be declared AFTER enum DisplayPage)
 RTC_DATA_ATTR uint8_t rtcSavedPage = PAGE_PRIMARY;
@@ -98,6 +198,83 @@ int gpsRxPin = 2;
 int gpsTxPin = 3;
 int gpsPowerPin = 1;  // GPIO 1 P-Channel MOSFET gate (-1 if not used, LOW = ON, HIGH = OFF)
 
+// ==========================================
+// 0a. Calendar & Hardware RTC Sync Helpers
+// ==========================================
+uint8_t getDaysInMonth(int month, int year) {
+  switch (month) {
+    case 1:
+    case 3:
+    case 5:
+    case 7:
+    case 8:
+    case 10:
+    case 12:
+      return 31;
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30;
+    case 2:
+      {
+        bool isLeap = ((year % 4 == 0) && (year % 100 != 0)) || (year % 400 == 0);
+        return isLeap ? 29 : 28;
+      }
+    default:
+      return 31;
+  }
+}
+
+uint8_t calcDayOfWeek(int day, int month, int year) {
+  // Sakamoto's algorithm: returns 0 = Sunday .. 6 = Saturday
+  static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+  if (month < 3) year -= 1;
+  return (uint8_t)((year + year / 4 - year / 100 + year / 400 + t[month - 1] + day) % 7);
+}
+
+void writeFullDateTimeToHwRtc(int second, int minute, int hour, int day, int month, int year) {
+  uint8_t dow = calcDayOfWeek(day, month, year);
+  hwRtc.setDate(dow, (uint8_t)day, (uint8_t)month, (uint16_t)year);
+  hwRtc.setTime((uint8_t)hour, (uint8_t)minute, (uint8_t)second);
+}
+
+// Updates ESP32Time & PCF85063A from local HH:MM:SS while detecting midnight date rollover
+void applyLocalTimeWithRollover(uint8_t newSecond, uint8_t newMinute, int newLocalHour, unsigned long nowMs) {
+  int prevHour = rtc.getHour(true);
+  int day = rtc.getDay();
+  int month = rtc.getMonth() + 1;
+  int year = rtc.getYear();
+
+  if (year < 2025) {
+    year = 2026;
+    month = 1;
+    day = 1;
+  }
+
+  // Detect forward midnight rollover (e.g., 23:xx -> 00:xx or 01:xx)
+  if (prevHour >= 20 && newLocalHour <= 3) {
+    day++;
+    uint8_t maxDays = getDaysInMonth(month, year);
+    if (day > maxDays) {
+      day = 1;
+      month++;
+      if (month > 12) {
+        month = 1;
+        year++;
+      }
+    }
+    Serial.printf("Midnight rollover detected -> Date advanced to %04d-%02d-%02d\n", year, month, day);
+  }
+
+  rtc.setTime(newSecond, newMinute, newLocalHour, day, month, year);
+
+  if (lastHwRtcSyncMs == 0 || (nowMs - lastHwRtcSyncMs) >= 60000UL) {
+    lastHwRtcSyncMs = nowMs;
+    writeFullDateTimeToHwRtc(newSecond, newMinute, newLocalHour, day, month, year);
+  }
+}
+
 void initHardwareRTC() {
   Wire.begin(RTC_SDA_PIN, RTC_SCL_PIN);
   hwRtc.begin();
@@ -109,39 +286,240 @@ void initHardwareRTC() {
   uint8_t curMonth = hwRtc.getMonth();
   uint16_t curYear = hwRtc.getYear();
 
-  if (curYear < 2025) {
+  if (curYear < 2025 || curMonth < 1 || curMonth > 12 || curDay < 1 || curDay > 31) {
     curYear = 2026;
     curMonth = 1;
     curDay = 1;
   }
 
   rtc.setTime(curSec, curMin, curHour, curDay, curMonth, curYear);
-  Serial.printf("RTC loaded from PCF85063A: %02u:%02u:%02u\n", curHour, curMin, curSec);
+  rtcSyncSource = RTC_SRC_HW;
+  Serial.printf("RTC loaded from PCF85063A: %04u-%02u-%02u %02u:%02u:%02u\n",
+                curYear, curMonth, curDay, curHour, curMin, curSec);
+  Serial.println("Commands: 'SYNC RTC YYYY-MM-DD HH:MM:SS' | 'SAVE SETTINGS' | 'RELOAD SETTINGS'");
 }
 
+// ==========================================
+// 0b. Serial Command Parser (SYNC RTC, SAVE/RELOAD/SHOW SETTINGS)
+// ==========================================
+extern int userUnits;
+extern double userLatitude;
+extern double userLongitude;
+extern double userAlt;
+extern int utcOffsetHours;
+extern float magDev;
+extern unsigned long retainCallsign;
+extern unsigned long initialBootTimeout;
+extern unsigned long deepSleepMode;
+extern float movingSpeedThreshold;
+extern int profileFullFlight;
+extern float bleRtcMinMoveMeters;
+extern unsigned long sdMaxHours;
+
+char serialCmdBuf[64];
+size_t serialCmdLen = 0;
+
+void printActiveSettings() {
+  const char* pageNames[] = {
+    "PAGE_PRIMARY", "PAGE_MAIN_DISPLAY", "PAGE_SKY_VIEW",
+    "PAGE_GPS_INFO", "PAGE_FLIGHT_PROFILE", "PAGE_SONDE_LIST", "PAGE_RTC_CLOCK"
+  };
+
+  Serial.println("==========================================");
+  Serial.printf(" ACTIVE CONFIGURATION (v%s)\n", versionName);
+  Serial.printf(" SD Card: %s | Source: %s\n",
+                sdCardReady ? "MOUNTED" : "NOT MOUNTED",
+                sdSettingsLoaded ? "/settings.txt (SD)" : "Settings.ino (Compiled)");
+  Serial.println("------------------------------------------");
+  Serial.printf(" userUnits             = %d (%s)\n", userUnits, (userUnits == 1) ? "Metric" : "Imperial");
+  Serial.printf(" userLatitude          = %.6f\n", userLatitude);
+  Serial.printf(" userLongitude         = %.6f\n", userLongitude);
+  Serial.printf(" userAlt               = %.1f ft\n", userAlt);
+  Serial.printf(" utcOffsetHours        = %d\n", utcOffsetHours);
+  Serial.printf(" magDev                = %.2f deg\n", magDev);
+  Serial.println("------------------------------------------");
+  Serial.printf(" retainCallsign        = %lu min\n", retainCallsign);
+  Serial.printf(" initialBootTimeout    = %lu min\n", initialBootTimeout);
+  Serial.printf(" deepSleepMode         = %lu min\n", deepSleepMode);
+  Serial.printf(" movingSpeedThreshold  = %.1f mph\n", movingSpeedThreshold);
+  Serial.printf(" profileFullFlight     = %d\n", profileFullFlight);
+  Serial.printf(" bleRtcMinMoveMeters   = %.1f m\n", bleRtcMinMoveMeters);
+  Serial.println("------------------------------------------");
+  Serial.printf(" enablePagePrimary       = %s\n", enablePagePrimary ? "true" : "false");
+  Serial.printf(" enablePageMainDisplay   = %s\n", enablePageMainDisplay ? "true" : "false");
+  Serial.printf(" enablePageSkyView       = %s\n", enablePageSkyView ? "true" : "false");
+  Serial.printf(" enablePageGpsInfo       = %s\n", enablePageGpsInfo ? "true" : "false");
+  Serial.printf(" enablePageFlightProfile = %s\n", enablePageFlightProfile ? "true" : "false");
+  Serial.printf(" enablePageSondeList     = %s\n", enablePageSondeList ? "true" : "false");
+  Serial.printf(" enablePageRtcClock      = %s\n", enablePageRtcClock ? "true" : "false");
+  Serial.printf(" defaultPage             = %s\n",
+                (defaultPage < PAGE_COUNT) ? pageNames[defaultPage] : "PAGE_PRIMARY");
+  Serial.println("------------------------------------------");
+  Serial.printf(" gpsInstalled          = %d\n", gpsInstalled);
+  Serial.printf(" gpsBaud               = %lu\n", (unsigned long)gpsBaud);
+  Serial.printf(" gpsRxPin              = %d\n", gpsRxPin);
+  Serial.printf(" gpsTxPin              = %d\n", gpsTxPin);
+  Serial.printf(" gpsPowerPin           = %d\n", gpsPowerPin);
+  Serial.println("==========================================");
+}
+
+void handleSerialCommand(const char* cmd) {
+  // Trim leading spaces
+  while (*cmd == ' ' || *cmd == '\t') cmd++;
+  if (*cmd == '\0') return;
+
+  if (strncasecmp(cmd, "SYNC RTC", 8) == 0) {
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+    const char* args = cmd + 8;
+    int parsed = sscanf(args, " %d-%d-%d %d:%d:%d", &year, &month, &day, &hour, &minute, &second);
+
+    if (parsed >= 5) {
+      if (parsed == 5) second = 0;
+      if (year >= 2025 && year <= 2099 &&
+          month >= 1 && month <= 12 &&
+          day >= 1 && day <= getDaysInMonth(month, year) &&
+          hour >= 0 && hour <= 23 &&
+          minute >= 0 && minute <= 59 &&
+          second >= 0 && second <= 59) {
+        rtc.setTime(second, minute, hour, day, month, year);
+        writeFullDateTimeToHwRtc(second, minute, hour, day, month, year);
+        lastHwRtcSyncMs = millis();
+        rtcSyncSource = RTC_SRC_HW;
+        screenDirty = true;
+        Serial.printf("OK: RTC synced to %04d-%02d-%02d %02d:%02d:%02d (Saved to PCF85063A)\n",
+                      year, month, day, hour, minute, second);
+      } else {
+        Serial.println("ERROR: Invalid date/time values. Use: SYNC RTC YYYY-MM-DD HH:MM:SS");
+      }
+    } else {
+      Serial.printf("Current RTC: %04d-%02d-%02d %02d:%02d:%02d\n",
+                    rtc.getYear(), rtc.getMonth() + 1, rtc.getDay(),
+                    rtc.getHour(true), rtc.getMinute(), rtc.getSecond());
+      Serial.println("Usage: SYNC RTC YYYY-MM-DD HH:MM:SS");
+    }
+  } else if (strcasecmp(cmd, "SAVE SETTINGS") == 0) {
+    if (sdCardReady) {
+      saveDefaultSettingsToSD();
+      Serial.println("OK: Current configuration saved to /settings.txt on SD card.");
+    } else {
+      Serial.println("ERROR: No SD card mounted; cannot save /settings.txt.");
+    }
+  } else if (strcasecmp(cmd, "RELOAD SETTINGS") == 0) {
+    if (gpsInstalled == 1) {
+      gpsSerial.end();
+    }
+    loadSettings();
+    // Re-mount SD_MMC so hot-swapped cards are cleanly detected before reading /settings.txt
+    SD_MMC.end();
+    initSDCard();
+    sdMaxHours = retainCallsign * 60000UL;
+    initGPS();
+    if (!isPageEnabled(currentPage)) {
+      currentPage = getFirstEnabledPage();
+    }
+    screenDirty = true;
+    Serial.println("OK: Settings reloaded and applied.");
+    printActiveSettings();
+  } else if (strcasecmp(cmd, "SHOW SETTINGS") == 0) {
+    printActiveSettings();
+  } else {
+    Serial.printf("Unknown command: '%s' (Available: SYNC RTC YYYY-MM-DD HH:MM:SS | SAVE SETTINGS | RELOAD SETTINGS | SHOW SETTINGS)\n", cmd);
+  }
+}
+
+void processSerialCommands() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\r' || c == '\n') {
+      if (serialCmdLen > 0) {
+        serialCmdBuf[serialCmdLen] = '\0';
+        handleSerialCommand(serialCmdBuf);
+        serialCmdLen = 0;
+      }
+    } else if (serialCmdLen < (sizeof(serialCmdBuf) - 1)) {
+      serialCmdBuf[serialCmdLen++] = c;
+    }
+  }
+}
+// ==========================================
+// 0c. Onboard SHTC3 Temperature & Humidity Reader (I2C 0x70)
+// ==========================================
+uint8_t shtc3Crc8(const uint8_t* data, size_t len) {
+  uint8_t crc = 0xFF;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (uint8_t b = 0; b < 8; b++) {
+      crc = (crc & 0x80) ? ((crc << 1) ^ 0x31) : (crc << 1);
+    }
+  }
+  return crc;
+}
+void updateSHTC3(bool forceRead) {
+  unsigned long now = millis();
+  if (!forceRead && shtc3HasValidReading && (now - lastShtc3ReadMs) < SHTC3_READ_INTERVAL_MS) {
+    return;
+  }
+  lastShtc3ReadMs = now;
+  // 1. Wake up SHTC3 (0x3517)
+  Wire.beginTransmission(SHTC3_I2C_ADDR);
+  Wire.write(0x35);
+  Wire.write(0x17);
+  if (Wire.endTransmission() != 0) {
+    return;
+  }
+  delayMicroseconds(500);
+  // 2. Trigger normal mode measurement, T first, clock stretching disabled (0x7866)
+  Wire.beginTransmission(SHTC3_I2C_ADDR);
+  Wire.write(0x78);
+  Wire.write(0x66);
+  if (Wire.endTransmission() != 0) {
+    return;
+  }
+  delay(15);  // Max measurement duration is 12.1 ms
+  // 3. Read 6 bytes: [Temp MSB, Temp LSB, Temp CRC, Hum MSB, Hum LSB, Hum CRC]
+  if (Wire.requestFrom((uint8_t)SHTC3_I2C_ADDR, (uint8_t)6) == 6) {
+    uint8_t buf[6];
+    for (int i = 0; i < 6; i++) {
+      buf[i] = Wire.read();
+    }
+    if (shtc3Crc8(&buf[0], 2) == buf[2] && shtc3Crc8(&buf[3], 2) == buf[5]) {
+      uint16_t rawT = ((uint16_t)buf[0] << 8) | buf[1];
+      uint16_t rawRH = ((uint16_t)buf[3] << 8) | buf[4];
+      shtc3TempC = -45.0f + 175.0f * ((float)rawT / 65535.0f);
+      shtc3Humidity = 100.0f * ((float)rawRH / 65535.0f);
+      if (shtc3Humidity < 0.0f) shtc3Humidity = 0.0f;
+      if (shtc3Humidity > 100.0f) shtc3Humidity = 100.0f;
+      shtc3HasValidReading = true;
+    }
+  }
+  // 4. Put SHTC3 back into low-power sleep mode (0xB098)
+  Wire.beginTransmission(SHTC3_I2C_ADDR);
+  Wire.write(0xB0);
+  Wire.write(0x98);
+  Wire.endTransmission();
+}
 // ==========================================
 // 1. Settings & Bridge Variables
 // ==========================================
 // Populated by loadSettings() in Settings.ino
+int userUnits = 0;  // 0 = Imperial, 1 = Metric
 double userLatitude = 0.0;
 double userLongitude = 0.0;
 double userAlt = 0.0;
 int utcOffsetHours = -7;
 float magDev = -12.57;
-unsigned long retainCallsign = 120;    // Minutes to retain sonde data after last packet
-unsigned long initialBootTimeout = 5;  // Minutes to stay awake on boot/button wake if no packet heard yet
-unsigned long deepSleepMode = 10;      // Minutes to sleep between BLE checks (0 = off)
-const int WAKE_BLE_SCAN_SEC = 12;      // Seconds to listen for slow-mode (10s) beacons on wakeup
-float movingSpeedThreshold = 5.0;      // mph threshold for dual-needle compass on mainDisplay
-int profileFullFlight = 1;             // 1 = full-flight compression, 0 = rolling 120-sample window
-
+unsigned long retainCallsign = 120;                  // Minutes to retain sonde data after last packet
+unsigned long initialBootTimeout = 5;                // Minutes to stay awake on boot/button wake if no packet heard yet
+unsigned long deepSleepMode = 10;                    // Minutes to sleep between BLE checks (0 = off)
+const int WAKE_BLE_SCAN_SEC = 12;                    // Seconds to listen for slow-mode (10s) beacons on wakeup
+float movingSpeedThreshold = 5.0;                    // mph threshold for dual-needle compass on mainDisplay
+int profileFullFlight = 1;                           // 1 = full-flight compression, 0 = rolling 120-sample window
+float bleRtcMinMoveMeters = 15.0;                    // Minimum sonde movement (meters) over 1 min before BLE can sync RTC
 const int BAT_ADC_PIN = 4;                           // GPIO 4 battery voltage divider
 const float BAT_DIVIDER_RATIO = 3.0f;                // Waveshare RLCD 4.2 uses a 3:1 divider (200k / 100k)
 const unsigned long BAT_READ_INTERVAL_MS = 30000UL;  // Read every 30 seconds
-
 float v_bat = 0.0f;
 unsigned long lastBatReadMs = 0;
-
 int batteryToSegments(float v) {
   if (v >= 4.05) return 5;
   if (v >= 3.90) return 4;
@@ -150,14 +528,12 @@ int batteryToSegments(float v) {
   if (v >= 3.45) return 1;
   return 0;
 }
-
 void updateBatteryVoltage(bool forceRead = false) {
   unsigned long now = millis();
   if (!forceRead && lastBatReadMs != 0 && (now - lastBatReadMs) < BAT_READ_INTERVAL_MS) {
     return;
   }
   lastBatReadMs = now;
-
   // Average 8 calibrated millivolt samples to smooth out Wi-Fi/BLE RF noise
   uint32_t totalMv = 0;
   for (int i = 0; i < 8; i++) {
@@ -165,18 +541,15 @@ void updateBatteryVoltage(bool forceRead = false) {
   }
   float pinMv = totalMv / 8.0f;
   float newVbat = (pinMv * BAT_DIVIDER_RATIO) / 1000.0f;
-
   // Trigger a redraw if the segment count changed or voltage shifted by >= 0.02V
   if (batteryToSegments(newVbat) != batteryToSegments(v_bat) || fabsf(newVbat - v_bat) >= 0.02f) {
     screenDirty = true;
   }
   v_bat = newVbat;
 }
-
 const int compassX = 95;
 const int compassY = 120;
 const int radius = 55;
-
 // Sonde telemetry & tracking state
 String mySerial = "NONE";
 float freq = 404.80;
@@ -191,18 +564,15 @@ float vel_v = 0.0;
 float speed = 0.0;
 float vSpeed = 0.0;
 float hSpeed = 0.0;
-
 // SkyView navigation & wind state
 float mySpeed = 0.0;
 float sdSpeed = 3.0;
 float windDirection = 0.0;
 float courseToBalloon = 0.0;
 float myBearing = 0.0;
-
 int hr = 0;
 int minn = 0;
 int sec = 0;
-
 unsigned long lastHeard = 0;
 unsigned long packetCount = 0;
 int resetSerial = 1;
@@ -211,14 +581,12 @@ float sdBurst = -500.0;
 float saveDistance = 0.0;
 bool sdGpsInstalled = false;
 bool GPSdataFlag = false;
-
 // ==========================================
 // 1b. GPS Initialization & Non-Blocking Update
 // ==========================================
 void initGPS() {
   sdGpsInstalled = (gpsInstalled == 1);
   GPSdataFlag = false;
-
   if (gpsInstalled == 1) {
     if (gpsPowerPin >= 0) {
       pinMode(gpsPowerPin, OUTPUT);
@@ -236,16 +604,13 @@ void initGPS() {
     Serial.println("GPS disabled in Settings (gpsInstalled = 0). Using fixed coordinates.");
   }
 }
-
 void updateGPS() {
   if (gpsInstalled != 1) {
     return;
   }
-
   while (gpsSerial.available() > 0) {
     gps.encode(gpsSerial.read());
   }
-
   // Override fixed coordinates when a valid GPS fix is active
   if (gps.location.isValid() && gps.location.age() < 5000) {
     userLatitude = gps.location.lat();
@@ -263,14 +628,12 @@ void updateGPS() {
   } else {
     GPSdataFlag = false;
   }
-
   // Sync RTC from GPS UTC time whenever a valid fix + valid time is active
   if (GPSdataFlag && gps.time.isValid() && gps.time.age() < 5000) {
     uint8_t hh = gps.time.hour();
     uint8_t mm = gps.time.minute();
     uint8_t ss = gps.time.second();
     int localHour = ((int)hh + utcOffsetHours + 24) % 24;
-
     int day = rtc.getDay();
     int month = rtc.getMonth() + 1;
     int year = rtc.getYear();
@@ -279,17 +642,15 @@ void updateGPS() {
       month = gps.date.month();
       year = gps.date.year();
     }
-
     rtc.setTime(ss, mm, localHour, day, month, year);
-
+    rtcSyncSource = RTC_SRC_GPS;
     unsigned long now = millis();
     if (lastHwRtcSyncMs == 0 || (now - lastHwRtcSyncMs) >= 60000UL) {
       lastHwRtcSyncMs = now;
-      hwRtc.setTime(localHour, mm, ss);
+      writeFullDateTimeToHwRtc(ss, mm, localHour, day, month, year);
     }
   }
 }
-
 // ==========================================
 // 2. Navigation Geometry Helper (Coords -> Sonde)
 // ==========================================
@@ -298,35 +659,28 @@ void updateSondeGeometry(double rxLat, double rxLon, double rxAltFt,
   const double DEG2RAD = PI / 180.0;
   const double RAD2DEG = 180.0 / PI;
   const double EARTH_RADIUS_M = 6371000.0;
-
   double lat1 = rxLat * DEG2RAD;
   double lat2 = txLat * DEG2RAD;
   double dLat = (txLat - rxLat) * DEG2RAD;
   double dLon = (txLon - rxLon) * DEG2RAD;
-
   // Haversine 2D ground distance
   double a = sin(dLat / 2.0) * sin(dLat / 2.0) + cos(lat1) * cos(lat2) * sin(dLon / 2.0) * sin(dLon / 2.0);
   double c = 2.0 * atan2(sqrt(a), sqrt(1.0 - a));
   double groundDistMeters = EARTH_RADIUS_M * c;
   double groundDistFeet = groundDistMeters * 3.28084;
-
   // Altitude delta in feet
   double dAltFeet = txAltFt - rxAltFt;
-
   // Use 3D slant distance when sonde altitude > 10,000 ft; revert to 2D ground distance <= 10,000 ft
   double effectiveDistFeet = groundDistFeet;
   if (txAltFt > 10000.0) {
     effectiveDistFeet = sqrt((groundDistFeet * groundDistFeet) + (dAltFeet * dAltFeet));
   }
-
   distanceToSonde = (float)(effectiveDistFeet / 5280.0);  // feet -> miles
   saveDistance = distanceToSonde;
-
   // Initial forward bearing (0-360 deg true)
   double y = sin(dLon) * cos(lat2);
   double x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon);
   double brng = atan2(y, x) * RAD2DEG;
-
   if (brng < 0.0) brng += 360.0;
   bearing = (float)brng;
   courseToBalloon = (float)brng;
@@ -344,7 +698,7 @@ void IRAM_ATTR onButtonPressISR() {
   unsigned long now = millis();
   if ((now - lastButtonIsrMs) >= BUTTON_DEBOUNCE_MS) {
     lastButtonIsrMs = now;
-    currentPage = (currentPage + 1) % PAGE_COUNT;
+    currentPage = getNextEnabledPage(currentPage);
     screenDirty = true;
   }
 }
@@ -387,7 +741,17 @@ void pushCanvasToRLCD(bool partial = false) {
 // ==========================================
 // 6. Primary Telemetry Page Renderer
 // ==========================================
+const char* getRtcSyncBadge() {
+  switch (rtcSyncSource) {
+    case RTC_SRC_GPS: return "RTC:GPS";
+    case RTC_SRC_BLE: return "RTC:BLE";
+    case RTC_SRC_HW:
+    default: return "RTC:HW";
+  }
+}
+
 void renderPrimaryPage(const DisplayTelemetry& d, unsigned long now, bool isLost, uint8_t pageNum) {
+  bool isMetric = (userUnits == 1);
   canvas.fillScreen(0);
   canvas.setFont(NULL);
   canvas.setTextColor(1);
@@ -395,9 +759,13 @@ void renderPrimaryPage(const DisplayTelemetry& d, unsigned long now, bool isLost
   // --- Header Bar ---
   canvas.setTextSize(2);
   canvas.setCursor(10, 10);
-  canvas.print("BLE TELEMETRY (0x3027)");
+  canvas.print("BLE RX (0x3027)");
+  canvas.setTextSize(1);
+  canvas.setCursor(268, 14);
+  canvas.print(getRtcSyncBadge());
+  canvas.setTextSize(2);
   canvas.setCursor(330, 10);
-  canvas.printf("[%u/%u]", pageNum + 1, PAGE_COUNT);
+  canvas.printf("[%u/%u]", getActivePageIndex(pageNum), getActivePageCount());
   canvas.drawFastHLine(0, 34, RLCD_W, 1);
   canvas.drawFastHLine(0, 35, RLCD_W, 1);
   if (!d.hasData) {
@@ -418,7 +786,6 @@ void renderPrimaryPage(const DisplayTelemetry& d, unsigned long now, bool isLost
       nextRowY += 35;
     }
 
-    // Show sleep countdown while initialBootTimeout is active
     if (deepSleepMode > 0 && !hasReceivedPacketSinceBoot && !isLost) {
       unsigned long timeoutMs = getActiveTimeoutMs();
       unsigned long elapsedMs = now - lastAnyPacketRxMs;
@@ -431,7 +798,6 @@ void renderPrimaryPage(const DisplayTelemetry& d, unsigned long now, bool isLost
       }
     }
 
-    // --- Version & Battery Footer (X = 10..202, leaving X = 255..395 open for SCAN #X / SLEEPING) ---
     canvas.drawFastHLine(0, 266, RLCD_W, 1);
     canvas.setCursor(10, 276);
     canvas.printf("v%s  BAT:%.2fV", versionName, v_bat);
@@ -439,7 +805,6 @@ void renderPrimaryPage(const DisplayTelemetry& d, unsigned long now, bool isLost
     pushCanvasToRLCD(false);
     return;
   }
-
 
   // --- Callsign & Status Badge ---
   canvas.setTextSize(3);
@@ -480,24 +845,52 @@ void renderPrimaryPage(const DisplayTelemetry& d, unsigned long now, bool isLost
   canvas.setCursor(295, 78);
   canvas.printf("BAT:%.2fV", v_bat);
   canvas.drawFastHLine(0, 102, RLCD_W, 1);
-  // --- Coordinates & Altitude ---
+
+  // --- Left Column: Coordinates & Altitude ---
   canvas.setTextSize(2);
   canvas.setCursor(10, 114);
   canvas.printf("LAT: %10.6f", d.lat);
   canvas.setCursor(10, 142);
   canvas.printf("LON: %10.6f", d.lon);
   canvas.setCursor(10, 170);
-  canvas.printf("ALT: %lu ft", (unsigned long)d.altFt);
+  if (isMetric) {
+    canvas.printf("ALT: %lu m", (unsigned long)roundf(d.altFt * 0.3048f));
+  } else {
+    canvas.printf("ALT: %lu ft", (unsigned long)d.altFt);
+  }
+
+  // --- Right Column: 3D/2D Distance to Sonde (DSEG7_Classic_Bold_36) ---
+  canvas.drawFastVLine(242, 102, 94, 1);
+  canvas.setTextSize(2);
+  canvas.setCursor(252, 110);
+  canvas.print(isMetric ? "DIST (km)" : "DIST (mi)");
+
+  updateSondeGeometry(userLatitude, userLongitude, userAlt, d.lat, d.lon, (double)d.altFt);
+  float shownDist = isLost ? 0.0f : (isMetric ? (distanceToSonde * 1.60934f) : distanceToSonde);
+
+  canvas.setFont(&DSEG7_Classic_Bold_36);
+  canvas.setTextSize(1);
+  canvas.setCursor(248, 178);
+  canvas.printf("%.1f", shownDist);
+  canvas.setFont(NULL);
+
   canvas.drawFastHLine(0, 196, RLCD_W, 1);
   // --- Speed, Heading & Vertical/Horizontal Velocities ---
+  canvas.setTextSize(2);
   canvas.setCursor(10, 208);
   canvas.printf("SPD: %.2f", d.speed);
   canvas.setCursor(205, 208);
   canvas.printf("HDG: %.1f deg", d.heading);
   canvas.setCursor(10, 236);
-  canvas.printf("Vv: %+.1f ft/m", d.velV);
-  canvas.setCursor(205, 236);
-  canvas.printf("Vh: %.1f ft/m", d.velH);
+  if (isMetric) {
+    canvas.printf("Vv: %+.1f m/s", d.velV / 196.8504f);
+    canvas.setCursor(205, 236);
+    canvas.printf("Vh: %.1f m/s", d.velH / 196.8504f);
+  } else {
+    canvas.printf("Vv: %+.1f ft/m", d.velV);
+    canvas.setCursor(205, 236);
+    canvas.printf("Vh: %.1f ft/m", d.velH);
+  }
   // --- Footer Bar ---
   canvas.drawFastHLine(0, 266, RLCD_W, 1);
   unsigned long ageSec = (now - d.rxMillis) / 1000;
@@ -505,6 +898,9 @@ void renderPrimaryPage(const DisplayTelemetry& d, unsigned long now, bool isLost
   canvas.printf("RSSI:%ddBm  dt:%lums  Age:%lus", d.rssi, d.intervalMs, ageSec);
   pushCanvasToRLCD(false);
 }
+
+
+
 void syncBridgeVariables(const DisplayTelemetry& d, bool isLost) {
   if (!d.hasData || isLost) {
     resetSerial = 1;
@@ -533,6 +929,10 @@ void renderDisplay() {
   d = latestTelemetry;
   portEXIT_CRITICAL(&dataMux);
   uint8_t page = currentPage;
+  if (!isPageEnabled(page)) {
+    page = getFirstEnabledPage();
+    currentPage = page;
+  }
   unsigned long now = millis();
   unsigned long activeTimeoutMs = getActiveTimeoutMs();
   bool isLost = (now - lastAnyPacketRxMs) >= activeTimeoutMs;
@@ -557,6 +957,9 @@ void renderDisplay() {
       break;
     case PAGE_SONDE_LIST:
       sondeList();
+      break;
+    case PAGE_RTC_CLOCK:
+      rtcClock();
       break;
     default:
       renderPrimaryPage(d, now, isLost, PAGE_PRIMARY);
@@ -660,6 +1063,24 @@ void recordProfileSample(float altFt, float velV, unsigned long rxMillis, bool i
   }
 }
 // ==========================================
+// 7b. BLE RTC Sync Movement Verification
+// ==========================================
+const unsigned long BLE_RTC_MOVE_WINDOW_MS = 60000UL;  // 1-minute observation window
+char rtcRefCallsign[9] = { 0 };
+double rtcRefLat = 0.0;
+double rtcRefLon = 0.0;
+unsigned long rtcRefStartMs = 0;
+double calculateCoordMoveMeters(double lat1, double lon1, double lat2, double lon2) {
+  const double DEG2RAD = PI / 180.0;
+  const double EARTH_RADIUS_M = 6371000.0;
+  double dLat = (lat2 - lat1) * DEG2RAD;
+  double dLon = (lon2 - lon1) * DEG2RAD;
+  double avgLat = ((lat1 + lat2) * 0.5) * DEG2RAD;
+  double x = dLon * cos(avgLat);
+  double y = dLat;
+  return sqrt(x * x + y * y) * EARTH_RADIUS_M;
+}
+// ==========================================
 // 8. Scan Callback
 // ==========================================
 class TelemetryScanCallbacks : public BLEAdvertisedDeviceCallbacks {
@@ -744,12 +1165,32 @@ class TelemetryScanCallbacks : public BLEAdvertisedDeviceCallbacks {
     latestTelemetry.rxMillis = now;
     portEXIT_CRITICAL(&dataMux);
     // Only sync time from BLE packet if an active GPS fix is NOT providing time
+    // AND the sonde has moved >= bleRtcMinMoveMeters over at least a 1-minute window
     if (!GPSdataFlag) {
-      int localHour = ((int)hh + utcOffsetHours + 24) % 24;
-      rtc.setTime(ss, mm, localHour, rtc.getDay(), rtc.getMonth() + 1, rtc.getYear());
-      if (lastHwRtcSyncMs == 0 || (now - lastHwRtcSyncMs) >= 60000UL) {
-        lastHwRtcSyncMs = now;
-        hwRtc.setTime(localHour, mm, ss);
+      bool allowBleRtcSync = false;
+      if (strncmp(rtcRefCallsign, pkt.callsign, 9) != 0 || rtcRefStartMs == 0) {
+        // First time seeing this callsign (or callsign changed): record baseline, do not sync RTC yet
+        strncpy(rtcRefCallsign, pkt.callsign, 9);
+        rtcRefLat = lat;
+        rtcRefLon = lon;
+        rtcRefStartMs = now;
+      } else if ((now - rtcRefStartMs) >= BLE_RTC_MOVE_WINDOW_MS) {
+        double movedMeters = calculateCoordMoveMeters(rtcRefLat, rtcRefLon, lat, lon);
+        if (movedMeters >= (double)bleRtcMinMoveMeters) {
+          allowBleRtcSync = true;
+          // Roll baseline forward so movement continues to be verified each minute
+          rtcRefLat = lat;
+          rtcRefLon = lon;
+          rtcRefStartMs = now;
+        } else {
+          // Sonde remained static over the 1-minute window; reset timer without syncing RTC
+          rtcRefStartMs = now;
+        }
+      }
+      if (allowBleRtcSync) {
+        int localHour = ((int)hh + utcOffsetHours + 24) % 24;
+        applyLocalTimeWithRollover(ss, mm, localHour, now);
+        rtcSyncSource = RTC_SRC_BLE;
       }
     }
     screenDirty = true;
@@ -830,12 +1271,20 @@ void setup() {
     rtc_gpio_hold_dis((gpio_num_t)gpsPowerPin);
     rtc_gpio_deinit((gpio_num_t)gpsPowerPin);
   }
+  // 1. Load compiled defaults, start hardware RTC (needed by loadStateFromSD), then mount SD & load /settings.txt
   loadSettings();
+  initHardwareRTC();
+  initSDCard();
   sdMaxHours = retainCallsign * 60000UL;
   esp_sleep_wakeup_cause_t wakeupReason = esp_sleep_get_wakeup_cause();
   bool isTimerWake = (wakeupReason == ESP_SLEEP_WAKEUP_TIMER) && rtcWasTimerSleep && (deepSleepMode > 0);
-  // Restore the page the user was viewing before sleep
-  currentPage = rtcSavedPage;
+  bool isButtonWake = (wakeupReason == ESP_SLEEP_WAKEUP_EXT0) && rtcWasTimerSleep;
+  // Restore saved page on deep-sleep wake, or use defaultPage on cold boot / reset
+  if (isTimerWake || isButtonWake) {
+    currentPage = isPageEnabled(rtcSavedPage) ? rtcSavedPage : getFirstEnabledPage();
+  } else {
+    currentPage = isPageEnabled(defaultPage) ? defaultPage : getFirstEnabledPage();
+  }
   if (isTimerWake) {
     rtcWakeCount++;
     Serial.printf("Timer wakeup #%u: performing quick BLE scan for 0x3027 beacons...\n", rtcWakeCount);
@@ -876,8 +1325,6 @@ void setup() {
   rtcWasTimerSleep = false;
   rtcWakeCount = 0;  // Reset wakeup counter once awake or woken by user button
   initGPS();
-  initHardwareRTC();
-  initSDCard();
   pinMode(buttonPin, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(buttonPin), onButtonPressISR, FALLING);
   if (!isTimerWake) {
@@ -901,12 +1348,26 @@ void setup() {
     lastAnyPacketRxMs = millis();
   }
   renderDisplay();
+  // Briefly display "SD CFG" badge on cold boot if /settings.txt overrides were applied
+  if (!isTimerWake && sdSettingsLoaded) {
+    canvas.fillRect(285, 274, 110, 22, 1);
+    canvas.setTextColor(0);
+    canvas.setFont(NULL);
+    canvas.setTextSize(2);
+    canvas.setCursor(296, 278);
+    canvas.print("SD CFG");
+    pushCanvasToRLCD(false);
+    delay(1200);
+    renderDisplay();
+  }
   Serial.println("Scanning continuously for 0x3027 telemetry frames...");
 }
 void loop() {
+  processSerialCommands();
   updateGPS();
   updateBatteryVoltage();
   pBLEScan->start(1, false);
+  processSerialCommands();
   updateGPS();
   unsigned long now = millis();
   unsigned long activeTimeoutMs = getActiveTimeoutMs();

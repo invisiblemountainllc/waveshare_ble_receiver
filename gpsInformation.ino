@@ -1,4 +1,6 @@
 void gpsInformation() {
+  bool isMetric = (userUnits == 1);
+
   canvas.fillScreen(0);
   canvas.setFont(NULL);
   canvas.setTextColor(1);
@@ -9,7 +11,7 @@ void gpsInformation() {
   canvas.setCursor(10, 10);
   canvas.print("GPS DIAGNOSTICS");
   canvas.setCursor(330, 10);
-  canvas.printf("[%u/%u]", PAGE_GPS_INFO + 1, PAGE_COUNT);
+  canvas.printf("[%u/%u]", getActivePageIndex(PAGE_GPS_INFO), getActivePageCount());
   canvas.drawFastHLine(0, 34, RLCD_W, 1);
   canvas.drawFastHLine(0, 35, RLCD_W, 1);
 
@@ -46,13 +48,21 @@ void gpsInformation() {
   canvas.printf("LON: %10.6f", userLongitude);
 
   canvas.setCursor(10, 134);
-  canvas.printf("ALT: %.1f ft", userAlt);
+  if (isMetric) {
+    canvas.printf("ALT: %.1f m", userAlt * 0.3048);
+  } else {
+    canvas.printf("ALT: %.1f ft", userAlt);
+  }
 
   canvas.drawFastHLine(0, 158, RLCD_W, 1);
 
   // --- Speed & Heading ---
   canvas.setCursor(10, 168);
-  canvas.printf("SPD: %.1f mph", mySpeed);
+  if (isMetric) {
+    canvas.printf("SPD: %.1f km/h", mySpeed * 1.60934f);
+  } else {
+    canvas.printf("SPD: %.1f mph", mySpeed);
+  }
   canvas.setCursor(205, 168);
 
   bool hasValidHeading = (gpsInstalled == 1) && GPSdataFlag && (mySpeed >= movingSpeedThreshold);
@@ -112,7 +122,6 @@ void gpsInformation() {
                   sdCardReady ? "OK" : "NO SD",
                   v_bat);
   }
-
 
   pushCanvasToRLCD(false);
 }

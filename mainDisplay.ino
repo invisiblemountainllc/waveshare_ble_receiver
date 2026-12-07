@@ -1,5 +1,7 @@
 void mainDisplay()
 {
+  bool isMetric = (userUnits == 1);
+
   canvas.fillScreen(0);
   // frame
   canvas.fillRect(5, 5, 3, 290, 1);
@@ -125,7 +127,7 @@ void mainDisplay()
     }
   }
 
-  float dispAltitude = saveAltitude / 1000; // so display is in x1000 feet
+  float dispAltitude = saveAltitude / 1000; // so display is in x1000 feet (bar height scaling)
   vel_v = vel_v * 196.9;                    // change meters per second to feet per minute
   speed = speed / 1.609;                    // change meters per second to mph
   if (resetSerial == 1) {
@@ -146,16 +148,25 @@ void mainDisplay()
   if (!resetSerial) {
     canvas.drawRoundRect(170, 59, 200, 75, 5, 1);
     canvas.setCursor(180, 80);
-    canvas.print("V: " + String(vSpeed, 0));
-    canvas.setCursor(180, 100);
-    canvas.print("Altitude: " + String(dispAltitude * 1000, 1) + " feet");
-    canvas.setCursor(265, 80);
-    canvas.print("H: " + String(hSpeed, 1) + " mph");
+    if (isMetric) {
+      canvas.print("V: " + String(vSpeed / 196.8504f, 1) + " m/s");
+      canvas.setCursor(180, 100);
+      canvas.print("Altitude: " + String(saveAltitude * 0.3048f, 0) + " m");
+      canvas.setCursor(270, 80);
+      canvas.print("H: " + String(hSpeed * 1.60934f, 0) + " km/h");
+    } else {
+      canvas.print("V: " + String(vSpeed, 0));
+      canvas.setCursor(180, 100);
+      canvas.print("Altitude: " + String(dispAltitude * 1000, 1) + " feet");
+      canvas.setCursor(265, 80);
+      canvas.print("H: " + String(hSpeed, 1) + " mph");
+    }
     canvas.setCursor(180, 120);
     canvas.print("Elev Angle: " + String(elevAngle, 1) + " deg");
     canvas.setFont(&DSEG7_Classic_Bold_84);
     canvas.setCursor(20, 280);
-    canvas.print(String(distanceToSonde, 1));
+    float dispDist = isMetric ? (distanceToSonde * 1.60934f) : distanceToSonde;
+    canvas.print(String(dispDist, 1));
   } else {
     canvas.setCursor(180, 80);
     if (gpsInstalled != 1) {
@@ -205,21 +216,24 @@ void mainDisplay()
 
   // altitude graphic
   if (!resetSerial) {
+    float dispMinAlt = isMetric ? (minAltitude * 0.3048f) : minAltitude;
+    float dispMaxAlt = isMetric ? (maxAltitude * 0.3048f) : maxAltitude;
+
     canvas.drawRoundRect(320, 170, 30, 120, 5, 1);
     canvas.fillRoundRect(320 + 5, 286 - dispAltitude, 20, dispAltitude, 5, 1);
     canvas.setFont(&FreeSerif12pt7b);
     canvas.setCursor(305, 160);
     if (vSpeed < sdBurst) {
       canvas.setCursor(225, 160);
-      String strMinAlt = String(minAltitude, 0);
+      String strMinAlt = String(dispMinAlt, 0);
       int strLength = strMinAlt.length();
       String pad = "";
       if (strLength < 5) { pad = " "; }
       if (strLength < 4) { pad = "  "; }
-      canvas.print(pad + String(minAltitude, 0) + " - " + String(maxAltitude, 0));
+      canvas.print(pad + String(dispMinAlt, 0) + " - " + String(dispMaxAlt, 0));
     } else {
       canvas.setCursor(305, 160);
-      canvas.print(String(maxAltitude, 0));
+      canvas.print(String(dispMaxAlt, 0));
     }
   }
 

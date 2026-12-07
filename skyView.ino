@@ -1,5 +1,7 @@
 void skyView()
 {
+  bool isMetric = (userUnits == 1);
+
   int16_t compassX2 = compassX + 110;
   int16_t compassY2 = compassY + 40;
   uint16_t radius2 = radius + 50;
@@ -167,22 +169,25 @@ void skyView()
       canvas.print("Reset: " + String(resetTime, 1) + resetUnits);
   }
 
+  float dispRelSpeed = isMetric ? (relativeSpeed * 1.60934f) : relativeSpeed;
+  float dispDist     = isMetric ? (distanceToSonde * 1.60934f) : distanceToSonde;
+
   canvas.setFont(&DSEG7_Classic_Bold_36);
-  if (relativeSpeed < 0)
+  if (dispRelSpeed < 0)
     canvas.setCursor(270, 280);
   else
     canvas.setCursor(300, 280);
-  canvas.print(String(relativeSpeed, 0));
+  canvas.print(String(dispRelSpeed, 0));
   canvas.setFont(&FreeSerif9pt7b);
-  canvas.setCursor(300, 235);
-  canvas.print(String("Rel. Speed"));
+  canvas.setCursor(280, 235);
+  canvas.print(isMetric ? "Rel. Spd (km/h)" : "Rel. Speed");
 
   canvas.setFont(&DSEG7_Classic_Bold_36);
   canvas.setCursor(15, 280);
-  canvas.print(String(distanceToSonde, 1));
+  canvas.print(String(dispDist, 1));
   canvas.setFont(&FreeSerif9pt7b);
-  canvas.setCursor(35, 235);
-  canvas.print(String("Distance"));
+  canvas.setCursor(20, 235);
+  canvas.print(isMetric ? "Distance (km)" : "Distance");
 
   float dispAltitude = saveAltitude / 1000; // so display is in x1000 feet
   vel_v = vel_v * 196.9;                    // change meters per second to feet per minute

@@ -31,6 +31,8 @@ void computeSondeDistBearing(double rxLat, double rxLon, double rxAltFt,
 
 void sondeList()
 {
+  bool isMetric = (userUnits == 1);
+
   canvas.fillScreen(0);
   canvas.setFont(NULL);
   canvas.setTextColor(1);
@@ -71,7 +73,7 @@ void sondeList()
     canvas.printf("LIST (%u/%u) [AUTO]", (unsigned int)count, (unsigned int)MAX_TRACKED_SONDES);
   }
   canvas.setCursor(330, 10);
-  canvas.printf("[%u/%u]", PAGE_SONDE_LIST + 1, PAGE_COUNT);
+  canvas.printf("[%u/%u]", getActivePageIndex(PAGE_SONDE_LIST), getActivePageCount());
 
   canvas.drawFastHLine(0, 34, RLCD_W, 1);
   canvas.drawFastHLine(0, 35, RLCD_W, 1);
@@ -91,7 +93,7 @@ void sondeList()
   canvas.setCursor(16, 44);
   canvas.print("CALLSIGN");
   canvas.setCursor(116, 44);
-  canvas.print("ALT (FT)");
+  canvas.print(isMetric ? "ALT (M)" : "ALT (FT)");
   canvas.setCursor(192, 44);
   canvas.print("DIST");
   canvas.setCursor(256, 44);
@@ -136,10 +138,15 @@ void sondeList()
 
     canvas.setTextSize(1);
     canvas.setCursor(116, y + 4);
-    canvas.printf("%6lu", (unsigned long)entries[i].last_alt_ft);
-
-    canvas.setCursor(186, y + 4);
-    canvas.printf("%5.1fmi", distMi);
+    if (isMetric) {
+      canvas.printf("%6lu", (unsigned long)roundf(entries[i].last_alt_ft * 0.3048f));
+      canvas.setCursor(186, y + 4);
+      canvas.printf("%5.1fkm", distMi * 1.60934f);
+    } else {
+      canvas.printf("%6lu", (unsigned long)entries[i].last_alt_ft);
+      canvas.setCursor(186, y + 4);
+      canvas.printf("%5.1fmi", distMi);
+    }
 
     canvas.setCursor(254, y + 4);
     canvas.printf("%3.0f%c", brgDeg, (char)247);
