@@ -4,7 +4,7 @@ void loadSettings() {
   userAlt        = 3017.0;
   utcOffsetHours = -7; // -7 for MST (Boise), -6 for MDT
   magDev = -12.57; // set this to 0.0 if you want to use true North instead of Magnetic North
-  retainCallsign     = 120;  // Minutes to retain last BLE packet data after a packet is heard (120 = 2 hours)
+  retainCallsign     = 60;  // Minutes to retain last BLE packet data after a packet is heard (120 = 2 hours)
   initialBootTimeout = 5;    // Minutes to stay awake on boot/button wake if NO packet is heard yet
   deepSleepMode      = 10;   // Minutes between wakeups in deep sleep (0 = disabled)
   movingSpeedThreshold = 5.0;    // Speed in mph to switch to dual-needle compass in mainDisplay.ino
