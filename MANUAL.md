@@ -1,4 +1,4 @@
-# Waveshare ESP32-S3-RLCD-4.2 BLE Sonde Telemetry Display — User Manual (v1.00)
+# Waveshare ESP32-S3-RLCD-4.2 BLE Sonde Telemetry Display — User Manual (v1.01)
 
 ## 1. Overview
 This project turns a **Waveshare ESP32-S3-RLCD-4.2** reflective LCD board into a low-power, sunlight-readable radiosonde telemetry receiver and chase display. It listens for custom `0x3027` BLE manufacturer advertisement frames (such as those broadcast by a Raspberry Pi running `autorx`), computes live 2D/3D bearing, elevation, and distance to the sonde, logs flight telemetry to an SD card, and manages battery life with configurable deep sleep cycles.
