@@ -1,6 +1,6 @@
 # ESP32-S3 RLCD Radiosonde BLE Telemetry Display
 
-An Arduino firmware project for the **Waveshare ESP32-S3-RLCD-4.2** (400×300 reflective monochrome ST7305 display) that passively scans for custom `0x3027` BLE telemetry advertisements (27-byte radiosonde payloads), computes live 3D/2D navigation geometry, logs flight telemetry to an onboard microSD card, syncs the hardware RTC, and renders six switchable views via a single hardware button. Questions or comments? [Email me](mailto:gregg@invisiblemountainllc.com)
+An Arduino firmware project for the **Waveshare ESP32-S3-RLCD-4.2** (400×300 reflective monochrome ST7305 display) that passively scans for custom `0x3027` BLE telemetry advertisements (27-byte radiosonde payloads), computes live 3D/2D navigation geometry, logs flight telemetry to an onboard microSD card, syncs the hardware RTC, and renders seven switchable views via a single hardware button. Questions or comments? [Email me](mailto:gregg@invisiblemountainllc.com)
 
 ---
 
