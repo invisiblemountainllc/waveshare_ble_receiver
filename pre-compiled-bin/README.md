@@ -1,6 +1,6 @@
 # Waveshare ESP32-S3 RLCD Firmware Installation (Windows 11)
 
-This guide explains how to flash the pre-compiled firmware onto your **Waveshare ESP32-S3 RLCD** display on Windows 11. No Arduino IDE, source code, or libraries are required.
+This guide explains how to flash the pre-compiled firmware onto your **Waveshare ESP32-S3 RLCD** display on Windows 11. No Arduino IDE, source code, or libraries are required. **IMPORTANT:** If you use the pre-compiled binary to install on the Waveshare display, you will want to insert a FAT32 formatted SD card in the display. On first boot, the display will create a settings.txt file on the card. You can then power the display down and and edit the settings.txt file on your PC (with a SD card reader) with your actual user position and other desired settings. Subsequent boots will then read your custom settings off the card. **Note also, that the pre-compiled code will put the display into deep sleep after 5 minutes**. The display is not off, it is sleeping. To wake the display up from a deep sleep, **press the left button on the display, not the normal middle (power button)**. Also, while the display is in deep sleep, **the USB will not connect to a PC while sleeping**, so it is important to know how to wake it up with the left button in that case!
 
 ---
 
