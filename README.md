@@ -68,8 +68,8 @@ Edit `Settings.ino` before flashing to match your receiver location and setup:
 
 ```cpp
 void loadSettings() {
-  userLatitude         = 43.543902;   // Fixed receiver latitude (used when GPS is off or searching)
-  userLongitude        = -115.113621; // Fixed receiver longitude
+  userLatitude         = 44.123902;   // Fixed receiver latitude (used when GPS is off or searching)
+  userLongitude        = -116.103621; // Fixed receiver longitude
   userAlt              = 3017.0;      // Fixed receiver elevation (feet)
   utcOffsetHours       = -7;          // Local timezone offset from UTC (-7 = MST, -6 = MDT)
   magDev               = -12.57;      // Magnetic declination in degrees
